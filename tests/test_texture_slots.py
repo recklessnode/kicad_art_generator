@@ -671,3 +671,48 @@ def test_a_ring_of_slot_isolates_and_a_necked_ring_does_not():
 def test_empty_mask_has_no_components():
     np = pytest.importorskip("numpy")
     assert tb.component_stats(np.zeros((8, 8), dtype=bool), 1.0)[0] == 0
+
+
+# --- island probe: judged against the untextured board's own islands ---------
+
+def _probed_layer(probe_comps, probe_fill, base_comps, base_fill):
+    """A LayerTexture shaped like F.Cu of SatoshiStarter dual-USB @ 87768d3:
+    the untextured board already has islands that removal ALWAYS deletes."""
+    lt = tb.LayerTexture(layer_name="F.Cu", side="front", net="GNDREF")
+    lt.fill_before_mm2 = 12077.552
+    lt.fill_after_mm2 = 11327.313
+    lt.slot_area_in_pour_mm2 = 719.515
+    lt.areas_before = [12037.942, 12.213, 4.614, 2.229, 0.796, 0.334]
+    lt.areas_after = [11210.441, 12.218, 4.616, 2.229, 0.796, 0.334]
+    lt.components_before = 6
+    lt.island_probe_components = probe_comps
+    lt.island_probe_fill_mm2 = probe_fill
+    lt.island_probe_baseline_components = base_comps
+    lt.island_probe_baseline_fill_mm2 = base_fill
+    return lt
+
+
+def test_islands_the_board_already_has_are_not_blamed_on_the_texture():
+    # Measured: the cut board's NEVER refill shows 12 components and 91.0 mm2
+    # more than its normal fill -- and so does the UNTEXTURED board's NEVER
+    # refill, to +-0.003 mm2. A 16 x 16 mm control patch gave the same numbers.
+    # Before the baseline existed the probe failed this texture.
+    lt = _probed_layer(12, 11327.313 + 91.011, 12, 12077.552 + 91.010)
+    v = tb.connectivity_verdict([lt])[0]
+    assert v["probe_comp_ok"] and v["dropped_ok"] and v["pass"]
+    assert abs(v["dropped_mm2"]) < 0.01
+
+
+def test_a_cell_the_texture_isolates_still_fails():
+    # One extra island (a ~9 mm2 spectre cell) on top of the board's own.
+    lt = _probed_layer(13, 11327.313 + 91.011 + 9.0, 12, 12077.552 + 91.010)
+    v = tb.connectivity_verdict([lt])[0]
+    assert not v["probe_comp_ok"]
+    assert not v["dropped_ok"]
+    assert not v["pass"]
+
+
+def test_without_a_baseline_the_old_rule_holds():
+    lt = _probed_layer(12, 11327.313 + 91.011, None, 0.0)
+    v = tb.connectivity_verdict([lt])[0]
+    assert not v["probe_comp_ok"]

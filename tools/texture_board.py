@@ -1902,6 +1902,12 @@ class LayerTexture:
     island_probe_components: int = None
     island_probe_areas: list = field(default_factory=list)
     island_probe_fill_mm2: float = 0.0
+    # The same NEVER-removal refill of the UNTEXTURED board: the islands this
+    # board already has, which island removal ALWAYS deletes on every fill. The
+    # probe's verdict is measured against these, not against the normal fill.
+    island_probe_baseline_components: int = None
+    island_probe_baseline_areas: list = field(default_factory=list)
+    island_probe_baseline_fill_mm2: float = 0.0
     min_thickness_mm: float = 0.0
     # --- add mode ---
     mode: str = "subtract"
@@ -3025,6 +3031,36 @@ def run_texture(board_path, ing_opts, tex_opts, sides, out_path, log=print):
         textures.append(lt)
     timings["before_measure_s"] = time.time() - t0
 
+    # ---- island probe baseline: the islands the board ALREADY has ----------
+    # The probe below refills the TEXTURED board with island removal NEVER and
+    # counts. Compared with the normal (ALWAYS) fill of the untextured board,
+    # that blames the texture for every fragment the untextured board already
+    # carries and the filler always deletes. Measured on SatoshiStarter dual-USB
+    # @ 87768d3: 91.0 mm2 on F.Cu and 91.2 mm2 on B.Cu, 6 extra components on
+    # F.Cu and 33 on B.Cu, identical to +-0.003 mm2 whether 1080 spectre cells
+    # were cut or a 16 x 16 mm patch -- so the probe failed every texture on
+    # that board, including ones that isolated nothing. The baseline is the
+    # same NEVER refill of the board before any keepout exists; the verdict
+    # then counts only what the texture added. Restored to the board's own
+    # modes and refilled afterwards, so every later measurement sees the same
+    # fill as before.
+    if tex_opts.island_probe and not add:
+        t0 = time.time()
+        old = _set_island_mode(board, pcbnew.ISLAND_REMOVAL_MODE_NEVER)
+        pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+        for res, lt in zip(results, textures):
+            lid = ing._layer_id(res.layer_name)
+            f = _simplified(net_fill(board, lid, res.pour_net))
+            lt.island_probe_baseline_fill_mm2 = _area_mm2(f)
+            m = raster_mask(f, rbox, tex_opts.px_per_mm)
+            (lt.island_probe_baseline_components,
+             lt.island_probe_baseline_areas, _) = \
+                component_stats(m, tex_opts.px_per_mm, 4)
+        for z, mode in old:
+            z.SetIslandRemovalMode(mode)
+        pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+        timings["island_probe_baseline_s"] = time.time() - t0
+
     # ---- place, cut, emit -------------------------------------------------
     t0 = time.time()
     for res, lt in zip(results, textures):
@@ -3275,7 +3311,13 @@ def connectivity_verdict(textures):
         expect = lt.slot_area_in_pour_mm2
         excess = removed - expect
         have_probe = lt.island_probe_components is not None
+        have_base = lt.island_probe_baseline_components is not None
         dropped = (lt.island_probe_fill_mm2 - lt.fill_after_mm2) if have_probe else None
+        if have_probe and have_base:
+            # Only what the TEXTURE made the filler delete: the untextured
+            # board's own deletions (baseline NEVER fill minus its normal fill)
+            # come off first.
+            dropped -= (lt.island_probe_baseline_fill_mm2 - lt.fill_before_mm2)
         sliver = (excess - dropped) if have_probe else None
         tol_dropped = max(0.2, 0.002 * expect)
 
@@ -3305,8 +3347,10 @@ def connectivity_verdict(textures):
             largest_ok = (lost <= expect + max(4.0, 0.25 * expect) + 1e-9)
         comp_ok = bool(comp_count_ok and tail_ok and largest_ok)
 
+        probe_limit = (lt.island_probe_baseline_components if have_base
+                       else lt.components_before)
         probe_comp_ok = (not have_probe or
-                         lt.island_probe_components <= lt.components_before)
+                         lt.island_probe_components <= probe_limit)
         dropped_ok = (dropped is None) or (dropped <= tol_dropped)
         # Fallback when the probe was skipped: the undecomposed excess is all
         # there is to go on, so it carries a looser tolerance and the verdict is
@@ -4214,6 +4258,13 @@ def print_subtract_report(a, tex, results, textures, timings, rbox):
                   "components are unchanged to 1e-9 mm2"
                   % (lt.areas_before[0] - lt.areas_after[0], same,
                      max(0, min(len(lt.areas_before), len(lt.areas_after)) - 1)))
+        if lt.island_probe_baseline_components is not None:
+            print("     probe baseline (untextured, island removal NEVER): %d "
+                  "components, %.3f mm2 the filler deletes on this board "
+                  "anyway; the textured probe may show no more than %d"
+                  % (lt.island_probe_baseline_components,
+                     lt.island_probe_baseline_fill_mm2 - lt.fill_before_mm2,
+                     lt.island_probe_baseline_components))
     if not all(v["have_probe"] for v in verdicts):
         print("  NOTE: --no-island-probe was given, so 'dropped' could not be "
               "separated from 'slivers' and the verdict rests on the total "
